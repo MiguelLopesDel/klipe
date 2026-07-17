@@ -1,0 +1,98 @@
+# Flatpak manifest — throwaway packaging spike for WF-0014 (NOT the product).
+#
+# UNTESTED here (built on Debian without flatpak). Expect 1–2 iterations on Arch:
+# flatpak-builder prints the correct sha256 for each source — replace the TODO markers.
+#
+# Build & install on a clean Arch (see README.md):
+#   sudo pacman -S flatpak flatpak-builder && reboot
+#   flatpak install flathub org.gnome.Platform//47 org.gnome.Sdk//47 \
+#       org.freedesktop.Platform.ffmpeg-full//24.08
+#   flatpak-builder --user --install --force-clean build-dir org.example.RecortesSpike.yaml
+#   flatpak run org.example.RecortesSpike
+#
+app-id: org.example.RecortesSpike
+runtime: org.gnome.Platform
+runtime-version: '47'          # GNOME 47 → freedesktop 24.08 base
+sdk: org.gnome.Sdk
+command: recortes-spike
+
+finish-args:
+  - --share=network             # download de URL via yt-dlp
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --socket=pulseaudio         # áudio da pré-visualização
+  - --device=dri                # aceleração gráfica da pré-visualização
+  # DELIBERADAMENTE ausente: --filesystem=home / --filesystem=host.
+  # Entrada e saída de arquivos passam pelos PORTAIS (Gtk.FileDialog).
+
+# GStreamer decode de H.264 para a prévia (Gtk.Video). Separado do ffmpeg binário
+# que empacotamos abaixo (esse é para a codificação por subprocesso do pipeline).
+add-extensions:
+  org.freedesktop.Platform.ffmpeg-full:
+    directory: lib/ffmpeg
+    version: '24.08'
+    add-ld-path: .
+    autodelete: false
+
+cleanup:
+  - /include
+  - /share/man
+  - '*.a'
+  - '*.la'
+
+modules:
+  # --- ffmpeg (GPL: libx264 + aac) para a codificação do pipeline -----------
+  - name: x264
+    buildsystem: autotools
+    config-opts: [--enable-shared, --enable-pic, --disable-cli]
+    sources:
+      - type: archive
+        url: https://code.videolan.org/videolan/x264/-/archive/stable/x264-stable.tar.bz2
+        sha256: TODO   # flatpak-builder informa o valor correto
+  - name: ffmpeg
+    buildsystem: autotools
+    config-opts:
+      - --enable-gpl               # libx264 exige build GPL (ver dossiê de licença)
+      - --enable-libx264
+      - --enable-encoder=aac
+      - --disable-nonfree          # nunca redistribuível
+      - --disable-doc
+      - --disable-ffplay
+    sources:
+      - type: archive
+        url: https://ffmpeg.org/releases/ffmpeg-7.1.tar.xz
+        sha256: TODO
+    # Registre `ffmpeg -buildconf` do binário resultante para o dossiê de licença/SBOM.
+
+  # --- yt-dlp standalone (binário self-contained) ---------------------------
+  - name: yt-dlp
+    buildsystem: simple
+    build-commands:
+      - install -Dm755 yt-dlp /app/bin/yt-dlp
+    sources:
+      - type: file
+        url: https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp
+        sha256: TODO
+    # TODO: fixar uma versão específica (não "latest") e adicionar yt-dlp-ejs para
+    # suporte completo ao YouTube (WF-0004). Deno abaixo é o runtime JS.
+
+  # --- deno (runtime JS aprovado para o yt-dlp) -----------------------------
+  - name: deno
+    buildsystem: simple
+    build-commands:
+      - install -Dm755 deno /app/bin/deno
+    sources:
+      - type: archive
+        url: https://github.com/denoland/deno/releases/latest/download/deno-x86_64-unknown-linux-gnu.zip
+        sha256: TODO
+
+  # --- o app (Python + GTK4, sem build; usa PyGObject do runtime GNOME) ------
+  - name: recortes-spike
+    buildsystem: simple
+    build-commands:
+      - install -Dm755 recortes_spike.py /app/bin/recortes-spike
+      - install -Dm644 org.example.RecortesSpike.desktop /app/share/applications/org.example.RecortesSpike.desktop
+      - install -Dm644 org.example.RecortesSpike.metainfo.xml /app/share/metainfo/org.example.RecortesSpike.metainfo.xml
+    sources:
+      - type: dir
+        path: .
