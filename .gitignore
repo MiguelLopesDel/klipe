@@ -3,10 +3,5 @@
 docs/research/discord-playback-matrix/*.mp4
 
 
-# spike build artifacts
-spike/build-dir/
-spike/.flatpak-builder/
-spike/AppDir/
-spike/repo/
-spike/*.AppImage
 __pycache__/
+*.pyc

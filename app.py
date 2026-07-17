@@ -1,0 +1,359 @@
+"""GTK4 desktop UI for the clip-preparation pipeline.
+
+Runs directly on the system (no Flatpak): needs GTK4 + PyGObject + GStreamer for
+the preview, and the ffmpeg / ffprobe / yt-dlp binaries on PATH.
+    Arch: sudo pacman -S gtk4 python-gobject gst-plugins-base gst-plugins-good \
+                        gst-plugins-bad gst-libav ffmpeg yt-dlp
+"""
+
+from __future__ import annotations
+
+import json
+import tempfile
+import threading
+from pathlib import Path
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+from gi.repository import Gio, GLib, Gtk  # noqa: E402
+
+from . import pipeline as P  # noqa: E402
+
+CONFIG_PATH = Path(GLib.get_user_config_dir()) / "recortes" / "config.json"
+
+
+def _fmt(seconds: float) -> str:
+    seconds = max(0.0, seconds)
+    h = int(seconds // 3600)
+    m = int((seconds % 3600) // 60)
+    s = seconds % 60
+    if h:
+        return f"{h:d}:{m:02d}:{s:06.3f}"
+    return f"{m:02d}:{s:06.3f}"
+
+
+def load_config() -> dict:
+    try:
+        return json.loads(CONFIG_PATH.read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def save_config(cfg: dict) -> None:
+    try:
+        CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        CONFIG_PATH.write_text(json.dumps(cfg, indent=2))
+    except OSError:
+        pass
+
+
+class Window(Gtk.ApplicationWindow):
+    def __init__(self, app: Gtk.Application):
+        super().__init__(application=app, title="Recortes")
+        self.set_default_size(860, 720)
+
+        self.cfg = load_config()
+        self.input_path: Path | None = None
+        self.out_dir = Path(self.cfg.get("last_output_dir", str(Path.home())))
+        self.in_time = 0.0
+        self.out_time = 0.0
+        self.duration = 0.0
+        self.cancel_event: threading.Event | None = None
+        self.worker: threading.Thread | None = None
+        self._tmp = Path(tempfile.mkdtemp(prefix="recortes-"))
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        root.set_margin_top(12)
+        root.set_margin_bottom(12)
+        root.set_margin_start(12)
+        root.set_margin_end(12)
+        self.set_child(root)
+
+        # --- source row: open file / youtube url --------------------------
+        src = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        open_btn = Gtk.Button(label="Abrir arquivo…")
+        open_btn.connect("clicked", self.on_open)
+        src.append(open_btn)
+
+        self.url_entry = Gtk.Entry()
+        self.url_entry.set_placeholder_text("ou cole uma URL (YouTube, etc.)")
+        self.url_entry.set_hexpand(True)
+        src.append(self.url_entry)
+
+        self.dl_btn = Gtk.Button(label="Baixar")
+        self.dl_btn.connect("clicked", self.on_download)
+        src.append(self.dl_btn)
+        root.append(src)
+
+        # --- preview -------------------------------------------------------
+        self.video = Gtk.Video()
+        self.video.set_autoplay(False)
+        self.video.set_vexpand(True)
+        root.append(self.video)
+
+        # --- marking row ---------------------------------------------------
+        mark = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        in_btn = Gtk.Button(label="Marcar início")
+        in_btn.connect("clicked", lambda *_: self.set_mark("in"))
+        mark.append(in_btn)
+        self.in_lbl = Gtk.Label(label="início 00:00.000")
+        mark.append(self.in_lbl)
+
+        out_btn = Gtk.Button(label="Marcar fim")
+        out_btn.connect("clicked", lambda *_: self.set_mark("out"))
+        mark.append(out_btn)
+        self.out_lbl = Gtk.Label(label="fim --:--")
+        mark.append(self.out_lbl)
+
+        reset_btn = Gtk.Button(label="Seleção inteira")
+        reset_btn.connect("clicked", lambda *_: self.reset_marks())
+        mark.append(reset_btn)
+        root.append(mark)
+
+        # --- settings ------------------------------------------------------
+        grid = Gtk.Grid(column_spacing=10, row_spacing=8)
+
+        grid.attach(Gtk.Label(label="Limite (MiB):", xalign=0), 0, 0, 1, 1)
+        self.limit_spin = Gtk.SpinButton.new_with_range(0.5, 500, 0.5)
+        self.limit_spin.set_value(float(self.cfg.get("size_limit_mib", 10.0)))
+        grid.attach(self.limit_spin, 1, 0, 1, 1)
+
+        grid.attach(Gtk.Label(label="Nome base:", xalign=0), 0, 1, 1, 1)
+        self.name_entry = Gtk.Entry()
+        self.name_entry.set_hexpand(True)
+        grid.attach(self.name_entry, 1, 1, 2, 1)
+
+        grid.attach(Gtk.Label(label="Pasta de saída:", xalign=0), 0, 2, 1, 1)
+        self.outdir_btn = Gtk.Button(label=str(self.out_dir))
+        self.outdir_btn.connect("clicked", self.on_pick_outdir)
+        grid.attach(self.outdir_btn, 1, 2, 2, 1)
+
+        self.quality_check = Gtk.CheckButton(label="Máxima qualidade (mais lento)")
+        self.quality_check.set_active(bool(self.cfg.get("max_quality", False)))
+        grid.attach(self.quality_check, 1, 3, 2, 1)
+        root.append(grid)
+
+        # --- action + progress --------------------------------------------
+        actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.process_btn = Gtk.Button(label="Processar")
+        self.process_btn.add_css_class("suggested-action")
+        self.process_btn.connect("clicked", self.on_process)
+        actions.append(self.process_btn)
+
+        self.cancel_btn = Gtk.Button(label="Cancelar")
+        self.cancel_btn.set_sensitive(False)
+        self.cancel_btn.connect("clicked", self.on_cancel)
+        actions.append(self.cancel_btn)
+        root.append(actions)
+
+        self.progress = Gtk.ProgressBar()
+        self.progress.set_show_text(True)
+        self.progress.set_text("pronto")
+        root.append(self.progress)
+
+        # --- log -----------------------------------------------------------
+        scroller = Gtk.ScrolledWindow()
+        scroller.set_min_content_height(140)
+        self.log_view = Gtk.TextView(editable=False, monospace=True)
+        self.log_buf = self.log_view.get_buffer()
+        scroller.set_child(self.log_view)
+        root.append(scroller)
+
+    # --- helpers ----------------------------------------------------------
+
+    def log(self, msg: str) -> None:
+        end = self.log_buf.get_end_iter()
+        self.log_buf.insert(end, msg + "\n")
+        mark = self.log_buf.create_mark(None, self.log_buf.get_end_iter(), False)
+        self.log_view.scroll_mark_onscreen(mark)
+
+    def stream_pos(self) -> float:
+        media = self.video.get_media_stream()
+        if media is None:
+            return 0.0
+        return media.get_timestamp() / 1_000_000.0
+
+    def load_media(self, path: Path) -> None:
+        self.input_path = path
+        self.video.set_file(Gio.File.new_for_path(str(path)))
+        try:
+            info = P.probe(path)
+            self.duration = info.duration
+        except Exception as exc:  # noqa: BLE001
+            self.log(f"Aviso ao ler duração: {exc}")
+            self.duration = 0.0
+        self.reset_marks()
+        self.name_entry.set_text(path.stem)
+        self.log(f"Carregado: {path.name}  ({_fmt(self.duration)})")
+
+    def reset_marks(self) -> None:
+        self.in_time = 0.0
+        self.out_time = self.duration
+        self.in_lbl.set_text(f"início {_fmt(self.in_time)}")
+        self.out_lbl.set_text(f"fim {_fmt(self.out_time)}")
+
+    def set_mark(self, which: str) -> None:
+        pos = self.stream_pos()
+        if which == "in":
+            self.in_time = pos
+            self.in_lbl.set_text(f"início {_fmt(pos)}")
+        else:
+            self.out_time = pos
+            self.out_lbl.set_text(f"fim {_fmt(pos)}")
+
+    def set_busy(self, busy: bool) -> None:
+        self.process_btn.set_sensitive(not busy)
+        self.dl_btn.set_sensitive(not busy)
+        self.cancel_btn.set_sensitive(busy)
+
+    # --- file / folder dialogs -------------------------------------------
+
+    def on_open(self, _btn: Gtk.Button) -> None:
+        dialog = Gtk.FileDialog(title="Escolher vídeo")
+        last = self.cfg.get("last_input_dir")
+        if last and Path(last).is_dir():
+            dialog.set_initial_folder(Gio.File.new_for_path(last))
+
+        def done(dlg, res):
+            try:
+                gfile = dlg.open_finish(res)
+            except GLib.Error:
+                return
+            path = Path(gfile.get_path())
+            self.cfg["last_input_dir"] = str(path.parent)
+            save_config(self.cfg)
+            self.load_media(path)
+
+        dialog.open(self, None, done)
+
+    def on_pick_outdir(self, _btn: Gtk.Button) -> None:
+        dialog = Gtk.FileDialog(title="Pasta de saída")
+        if self.out_dir.is_dir():
+            dialog.set_initial_folder(Gio.File.new_for_path(str(self.out_dir)))
+
+        def done(dlg, res):
+            try:
+                gfile = dlg.select_folder_finish(res)
+            except GLib.Error:
+                return
+            self.out_dir = Path(gfile.get_path())
+            self.outdir_btn.set_label(str(self.out_dir))
+            self.cfg["last_output_dir"] = str(self.out_dir)
+            save_config(self.cfg)
+
+        dialog.select_folder(self, None, done)
+
+    # --- background job plumbing -----------------------------------------
+
+    def _ui_progress(self, frac: float, label: str) -> None:
+        def apply():
+            self.progress.set_fraction(max(0.0, min(1.0, frac)))
+            self.progress.set_text(label or f"{frac*100:.0f}%")
+            return False
+        GLib.idle_add(apply)
+
+    def _ui_log(self, msg: str) -> None:
+        GLib.idle_add(lambda: (self.log(msg), False)[1])
+
+    def _cancelled(self) -> bool:
+        return self.cancel_event is not None and self.cancel_event.is_set()
+
+    def _start_worker(self, fn) -> None:
+        self.cancel_event = threading.Event()
+        self.set_busy(True)
+        self.worker = threading.Thread(target=fn, daemon=True)
+        self.worker.start()
+
+    def _finish(self, message: str, error: bool = False) -> None:
+        def apply():
+            self.set_busy(False)
+            self.log(message)
+            if not error:
+                self.progress.set_text(message)
+            return False
+        GLib.idle_add(apply)
+
+    # --- actions ----------------------------------------------------------
+
+    def on_download(self, _btn: Gtk.Button) -> None:
+        url = self.url_entry.get_text().strip()
+        if not url:
+            self.log("Cole uma URL primeiro.")
+            return
+
+        def job():
+            try:
+                path = P.download_url(
+                    url, self._tmp,
+                    progress=self._ui_progress, log=self._ui_log,
+                    should_cancel=self._cancelled,
+                )
+                GLib.idle_add(lambda: (self.load_media(path), False)[1])
+                self._finish("Download concluído.")
+            except P.Cancelled:
+                self._finish("Download cancelado.")
+            except Exception as exc:  # noqa: BLE001
+                self._finish(f"Erro no download: {exc}", error=True)
+
+        self._start_worker(job)
+
+    def on_process(self, _btn: Gtk.Button) -> None:
+        if not self.input_path:
+            self.log("Abra um arquivo ou baixe uma URL primeiro.")
+            return
+        start, end = self.in_time, self.out_time
+        if end <= 0:
+            end = self.duration
+        if end - start <= 0:
+            self.log("Seleção inválida: o fim precisa ser depois do início.")
+            return
+
+        base = self.name_entry.get_text().strip() or self.input_path.stem
+        limit = int(self.limit_spin.get_value() * 1024 * 1024)
+        preset = P.QUALITY_PRESET if self.quality_check.get_active() else P.DEFAULT_PRESET
+        out_dir = self.out_dir
+        src = self.input_path
+
+        self.cfg["size_limit_mib"] = self.limit_spin.get_value()
+        self.cfg["max_quality"] = self.quality_check.get_active()
+        self.cfg["last_output_dir"] = str(out_dir)
+        save_config(self.cfg)
+
+        def job():
+            try:
+                outs = P.process_clip(
+                    src, start, end, out_dir, base,
+                    limit=limit, preset=preset,
+                    progress=self._ui_progress, log=self._ui_log,
+                    should_cancel=self._cancelled,
+                )
+                self._finish(f"Pronto: {len(outs)} arquivo(s) em {out_dir}")
+            except P.Cancelled:
+                self._finish("Processamento cancelado.")
+            except Exception as exc:  # noqa: BLE001
+                self._finish(f"Erro: {exc}", error=True)
+
+        self._start_worker(job)
+
+    def on_cancel(self, _btn: Gtk.Button) -> None:
+        if self.cancel_event:
+            self.cancel_event.set()
+            self.log("Cancelando…")
+
+
+class RecortesApp(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id="io.github.miguellopesdel.Recortes")
+
+    def do_activate(self):
+        win = self.props.active_window or Window(self)
+        win.present()
+
+
+def main() -> int:
+    return RecortesApp().run(None)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

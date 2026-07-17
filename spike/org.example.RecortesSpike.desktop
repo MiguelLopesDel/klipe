@@ -1,8 +1,0 @@
-[Desktop Entry]
-Type=Application
-Name=Recortes Spike (WF-0014)
-Comment=Throwaway packaging spike — not the product
-Exec=recortes-spike
-Icon=org.example.RecortesSpike
-Terminal=false
-Categories=AudioVideo;Utility;
