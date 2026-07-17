@@ -9,3 +9,4 @@ spike/.flatpak-builder/
 spike/AppDir/
 spike/repo/
 spike/*.AppImage
+__pycache__/
