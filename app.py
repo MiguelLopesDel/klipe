@@ -18,9 +18,10 @@ import gi
 gi.require_version("Gtk", "4.0")
 from gi.repository import Gio, GLib, Gtk  # noqa: E402
 
+from . import deps  # noqa: E402
 from . import pipeline as P  # noqa: E402
 
-CONFIG_PATH = Path(GLib.get_user_config_dir()) / "recortes" / "config.json"
+CONFIG_PATH = Path(GLib.get_user_config_dir()) / "klipe" / "config.json"
 
 # Browsers yt-dlp can read live cookies from (--cookies-from-browser).
 BROWSERS = ["firefox", "chromium", "chrome", "brave", "edge", "vivaldi", "opera"]
@@ -53,7 +54,7 @@ def save_config(cfg: dict) -> None:
 
 class Window(Gtk.ApplicationWindow):
     def __init__(self, app: Gtk.Application):
-        super().__init__(application=app, title="Recortes")
+        super().__init__(application=app, title="Klipe")
         self.set_default_size(860, 720)
 
         self.cfg = load_config()
@@ -64,7 +65,7 @@ class Window(Gtk.ApplicationWindow):
         self.duration = 0.0
         self.cancel_event: threading.Event | None = None
         self.worker: threading.Thread | None = None
-        self._tmp = Path(tempfile.mkdtemp(prefix="recortes-"))
+        self._tmp = Path(tempfile.mkdtemp(prefix="klipe-"))
 
         root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
         root.set_margin_top(12)
@@ -179,6 +180,113 @@ class Window(Gtk.ApplicationWindow):
         self.log_buf = self.log_view.get_buffer()
         scroller.set_child(self.log_view)
         root.append(scroller)
+
+        # Check optional runtime tools once the window is up.
+        GLib.idle_add(self.check_startup_deps)
+
+    # --- dependency checking ---------------------------------------------
+
+    def check_startup_deps(self) -> bool:
+        miss = deps.missing(deps.RUNTIME_DEPS)
+        if miss:
+            self.show_deps_dialog(
+                miss, "Para o Klipe funcionar por completo, faltam estas "
+                "dependências. Você pode instalar agora ou seguir sem elas "
+                "(alguns recursos ficam indisponíveis).")
+        return False
+
+    def ensure_deps(self, keys: list[str], intro: str) -> bool:
+        miss = [d for d in deps.by_keys(keys) if not d.ok()]
+        if miss:
+            self.show_deps_dialog(miss, intro)
+            return False
+        return True
+
+    def show_deps_dialog(self, miss: list, intro: str) -> None:
+        dlg = Gtk.Window(title="Dependências")
+        dlg.set_transient_for(self)
+        dlg.set_modal(True)
+        dlg.set_default_size(600, -1)
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        for m in (box.set_margin_top, box.set_margin_bottom,
+                  box.set_margin_start, box.set_margin_end):
+            m(14)
+        dlg.set_child(box)
+
+        head = Gtk.Label(label=intro, wrap=True, xalign=0)
+        box.append(head)
+
+        for d in miss:
+            txt = f"•  <b>{GLib.markup_escape_text(d.label)}</b> — {GLib.markup_escape_text(d.purpose)}"
+            if d.note:
+                txt += f"\n    <i>{GLib.markup_escape_text(d.note)}</i>"
+            lbl = Gtk.Label(xalign=0, wrap=True)
+            lbl.set_markup(txt)
+            box.append(lbl)
+
+        cmd = deps.install_command_str(miss)
+        cmd_lbl = Gtk.Label(xalign=0, selectable=True, wrap=True)
+        cmd_lbl.set_markup(f"<tt>{GLib.markup_escape_text(cmd)}</tt>")
+        box.append(cmd_lbl)
+
+        log_scroll = Gtk.ScrolledWindow()
+        log_scroll.set_min_content_height(120)
+        log_scroll.set_visible(False)
+        log_view = Gtk.TextView(editable=False, monospace=True)
+        log_buf = log_view.get_buffer()
+        log_scroll.set_child(log_view)
+        box.append(log_scroll)
+
+        btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8,
+                       halign=Gtk.Align.END)
+        install_btn = Gtk.Button(label="Instalar com pacman")
+        install_btn.add_css_class("suggested-action")
+        copy_btn = Gtk.Button(label="Copiar comando")
+        close_btn = Gtk.Button(label="Fechar")
+        if not deps.has_pacman():
+            install_btn.set_sensitive(False)
+            install_btn.set_tooltip_text("pacman não encontrado (não é Arch?)")
+        btns.append(install_btn)
+        btns.append(copy_btn)
+        btns.append(close_btn)
+        box.append(btns)
+
+        def append_log(msg: str) -> None:
+            log_buf.insert(log_buf.get_end_iter(), msg + "\n")
+            mark = log_buf.create_mark(None, log_buf.get_end_iter(), False)
+            log_view.scroll_mark_onscreen(mark)
+
+        def on_copy(_b):
+            self.get_clipboard().set(cmd)
+            copy_btn.set_label("Copiado ✓")
+
+        def on_install(_b):
+            install_btn.set_sensitive(False)
+            close_btn.set_sensitive(False)
+            log_scroll.set_visible(True)
+
+            def worker():
+                ok = deps.install(
+                    miss, log=lambda m: GLib.idle_add(
+                        lambda mm=m: (append_log(mm), False)[1]))
+
+                def done():
+                    close_btn.set_sensitive(True)
+                    if ok and not deps.missing(miss):
+                        install_btn.set_label("Instalado ✓")
+                        append_log("Tudo pronto — pode fechar.")
+                    else:
+                        install_btn.set_sensitive(True)
+                    return False
+                GLib.idle_add(done)
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        install_btn.connect("clicked", on_install)
+        copy_btn.connect("clicked", on_copy)
+        close_btn.connect("clicked", lambda _b: dlg.close())
+        dlg.present()
 
     # --- helpers ----------------------------------------------------------
 
@@ -302,6 +410,12 @@ class Window(Gtk.ApplicationWindow):
             self.log("Cole uma URL primeiro.")
             return
 
+        need = ["yt-dlp"]
+        if "youtu" in url.lower():
+            need.append("js")
+        if not self.ensure_deps(need, "Para baixar, faltam dependências:"):
+            return
+
         cookies = None
         if self.login_check.get_active():
             cookies = BROWSERS[self.browser_dd.get_selected()]
@@ -329,6 +443,8 @@ class Window(Gtk.ApplicationWindow):
     def on_process(self, _btn: Gtk.Button) -> None:
         if not self.input_path:
             self.log("Abra um arquivo ou baixe uma URL primeiro.")
+            return
+        if not self.ensure_deps(["ffmpeg"], "Para processar, instale o FFmpeg:"):
             return
         start, end = self.in_time, self.out_time
         if end <= 0:
@@ -370,9 +486,9 @@ class Window(Gtk.ApplicationWindow):
             self.log("Cancelando…")
 
 
-class RecortesApp(Gtk.Application):
+class KlipeApp(Gtk.Application):
     def __init__(self):
-        super().__init__(application_id="io.github.miguellopesdel.Recortes")
+        super().__init__(application_id="io.github.miguellopesdel.Klipe")
 
     def do_activate(self):
         win = self.props.active_window or Window(self)
@@ -380,7 +496,7 @@ class RecortesApp(Gtk.Application):
 
 
 def main() -> int:
-    return RecortesApp().run(None)
+    return KlipeApp().run(None)
 
 
 if __name__ == "__main__":

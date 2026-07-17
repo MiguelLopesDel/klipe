@@ -1,4 +1,4 @@
-# Recortes
+# Klipe
 
 Prepara clipes de vídeo para upload **manual** no Discord: abre um arquivo local
 ou baixa uma URL (YouTube etc.), você marca início/fim, e ele gera MP4(s) prontos
@@ -25,9 +25,16 @@ sudo pacman -S gtk4 python-gobject \
 Na raiz do repositório:
 
 ```bash
-python -m recortes
+python -m klipe
 # ou
-./recortes/run.sh
+./klipe/run.sh
+```
+
+Na primeira vez, se faltar alguma dependência o próprio Klipe avisa e oferece
+instalar (via `pacman`). Para conferir a qualquer momento:
+
+```bash
+python -m klipe.deps
 ```
 
 ## Como usar
@@ -61,8 +68,8 @@ python -m recortes
 O núcleo funciona por linha de comando, útil para testar/roteirizar:
 
 ```bash
-python -m recortes.pipeline probe   VIDEO.mp4
-python -m recortes.pipeline process VIDEO.mp4 --start 30 --end 480 --out ./saida --name jogo
-python -m recortes.pipeline download "https://youtu.be/..." --out ./baixados
-python -m recortes.pipeline download "https://youtu.be/..." --cookies-from-browser firefox
+python -m klipe.pipeline probe   VIDEO.mp4
+python -m klipe.pipeline process VIDEO.mp4 --start 30 --end 480 --out ./saida --name jogo
+python -m klipe.pipeline download "https://youtu.be/..." --out ./baixados
+python -m klipe.pipeline download "https://youtu.be/..." --cookies-from-browser firefox
 ```
