@@ -372,7 +372,19 @@ def process_clip(input_path: os.PathLike | str, start: float, end: float,
 
 # --- youtube download --------------------------------------------------------
 
-_DL_RE = re.compile(r"\[download\]\s+([\d.]+)%")
+# yt-dlp --newline output. Progress arrives per stream (video, then audio),
+# each 0->100%, followed by a Merger/Remux step. We map the streams into
+# non-overlapping bar ranges so the bar advances monotonically instead of
+# resetting between streams.
+_DEST_RE = re.compile(r'^\[download\]\s+Destination:\s+(.+)$')
+_PCT_RE = re.compile(r'^\[download\]\s+([\d.]+)%')
+_MERGE_RE = re.compile(r'^\[Merger\] Merging formats into "(.+)"$')
+_REMUX_RE = re.compile(r'^\[(?:VideoRemuxer|VideoConvertor)\].*into "(.+)"$')
+_EXTRACT_RE = re.compile(r'^\[ExtractAudio\] Destination:\s+(.+)$')
+_ALREADY_RE = re.compile(r'^\[download\]\s+(.+?) has already been downloaded')
+
+# (lo, hi) bar range per stream index; extra streams clamp to the last band.
+_STREAM_BANDS = [(0.0, 0.85), (0.85, 0.97)]
 
 
 def download_url(url: str, out_dir: os.PathLike | str,
@@ -380,25 +392,36 @@ def download_url(url: str, out_dir: os.PathLike | str,
                  log: LogCB = _noop_log,
                  should_cancel: CancelCB = _never_cancel,
                  cookies_from_browser: Optional[str] = None) -> Path:
-    """Download `url` with yt-dlp into out_dir, return the final file path."""
+    """Download `url` with yt-dlp into out_dir, return the final file path.
+
+    `cookies_from_browser` (e.g. "firefox", "chromium") reads the logged-in
+    session from that browser so subscriber/members-only/purchased content you
+    have access to can be downloaded. Cookies are read live and never stored.
+    """
     ytdlp = _tool("yt-dlp")
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    template = str(out_dir / "%(title).80s [%(id)s].%(ext)s")
+    template = str(out_dir / "%(id)s.%(ext)s")
 
     cmd = [ytdlp, "--no-playlist", "--newline",
-           "-f", "bv*+ba/b", "--merge-output-format", "mp4",
-           "-o", template, "--print", "after_move:filepath", url]
+           "-f", "bv*+ba/b",
+           "--merge-output-format", "mp4",   # container when merging streams
+           "--remux-video", "mp4",           # ensure mp4 for single-file too
+           "-o", template, url]
     if cookies_from_browser:
         cmd[1:1] = ["--cookies-from-browser", cookies_from_browser]
+        log(f"Login: usando cookies do {cookies_from_browser}.")
 
     log(f"Baixando: {url}")
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, text=True, bufsize=1)
+
     final_path: Optional[str] = None
+    stream_idx = -1
+    label = "baixando"
     try:
         assert proc.stdout is not None
-        for line in proc.stdout:
+        for raw in proc.stdout:
             if should_cancel():
                 proc.terminate()
                 try:
@@ -406,13 +429,32 @@ def download_url(url: str, out_dir: os.PathLike | str,
                 except subprocess.TimeoutExpired:
                     proc.kill()
                 raise Cancelled()
-            line = line.rstrip()
-            m = _DL_RE.search(line)
+            line = raw.rstrip()
+
+            m = _DEST_RE.match(line)
             if m:
-                progress(float(m.group(1)) / 100.0, "baixando")
-            elif line and os.path.isabs(line) and Path(line).exists():
-                final_path = line
-            elif line:
+                stream_idx += 1
+                label = {0: "baixando vídeo", 1: "baixando áudio"}.get(
+                    stream_idx, "baixando")
+                continue
+
+            m = _PCT_RE.match(line)
+            if m:
+                pct = float(m.group(1)) / 100.0
+                lo, hi = (_STREAM_BANDS[min(stream_idx, len(_STREAM_BANDS) - 1)]
+                          if stream_idx >= 0 else (0.0, 0.97))
+                progress(lo + (hi - lo) * pct, label)
+                continue
+
+            m = (_MERGE_RE.match(line) or _REMUX_RE.match(line)
+                 or _EXTRACT_RE.match(line) or _ALREADY_RE.match(line))
+            if m:
+                final_path = m.group(1)
+                progress(0.98, "finalizando")
+                continue
+
+            # Surface warnings/errors; hide routine extractor chatter.
+            if line.startswith(("WARNING", "ERROR")):
                 log(line)
         rc = proc.wait()
         if rc != 0:
@@ -421,10 +463,24 @@ def download_url(url: str, out_dir: os.PathLike | str,
         if proc.poll() is None:
             proc.kill()
 
-    if not final_path:
+    # Resolve the final file: prefer the parsed path, else newest mp4/mkv.
+    result: Optional[Path] = None
+    if final_path:
+        cand = Path(final_path)
+        if not cand.is_absolute():
+            cand = out_dir / cand.name
+        if cand.exists():
+            result = cand
+    if result is None:
+        vids = sorted(
+            (p for ext in ("*.mp4", "*.mkv", "*.webm") for p in out_dir.glob(ext)),
+            key=lambda p: p.stat().st_mtime)
+        result = vids[-1] if vids else None
+    if result is None:
         raise RuntimeError("Download concluído mas não localizei o arquivo final.")
+
     progress(1.0, "download concluído")
-    return Path(final_path)
+    return result
 
 
 # --- CLI (headless testing) --------------------------------------------------
@@ -445,6 +501,8 @@ def _main(argv: Optional[List[str]] = None) -> int:
     d = sub.add_parser("download", help="baixar uma URL com yt-dlp")
     d.add_argument("url")
     d.add_argument("--out", default=".")
+    d.add_argument("--cookies-from-browser", default=None,
+                   help="ex.: firefox, chromium, chrome, brave (login p/ Premium)")
 
     pr = sub.add_parser("probe", help="mostrar info do arquivo")
     pr.add_argument("input")
@@ -463,7 +521,8 @@ def _main(argv: Optional[List[str]] = None) -> int:
         return 0
 
     if args.cmd == "download":
-        path = download_url(args.url, args.out, prog, log)
+        path = download_url(args.url, args.out, prog, log,
+                            cookies_from_browser=args.cookies_from_browser)
         print()
         print(path)
         return 0

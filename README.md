@@ -13,10 +13,12 @@ sua máquina.
 ```bash
 sudo pacman -S gtk4 python-gobject \
                gst-plugins-base gst-plugins-good gst-plugins-bad gst-libav \
-               ffmpeg yt-dlp
+               ffmpeg yt-dlp deno
 ```
 
-(Os pacotes `gst-*` são o que o `Gtk.Video` usa para decodificar a pré-visualização.)
+- Os pacotes `gst-*` são o que o `Gtk.Video` usa para decodificar a pré-visualização.
+- O `deno` é o runtime JS que o `yt-dlp` precisa para extrair vídeos do YouTube
+  hoje em dia (sem ele, o download do YouTube falha ou vem incompleto).
 
 ## Rodar
 
@@ -31,6 +33,10 @@ python -m recortes
 ## Como usar
 
 1. **Abrir arquivo…** ou colar uma URL e clicar **Baixar**.
+   - Para baixar conteúdo **Premium / de membros / que você comprou**, marque
+     **Usar minha conta (login do navegador)** e escolha o navegador onde você
+     está logado. Os cookies são lidos ao vivo (nada é salvo). Use com bom senso
+     — automatizar download pode violar os termos do serviço.
 2. Use os controles do player para navegar; clique **Marcar início** e **Marcar
    fim** nos pontos desejados (ou **Seleção inteira** para o vídeo todo).
 3. Ajuste, se quiser: **Limite (MiB)** (padrão 10 = Discord grátis), **Nome base**,
@@ -58,4 +64,5 @@ O núcleo funciona por linha de comando, útil para testar/roteirizar:
 python -m recortes.pipeline probe   VIDEO.mp4
 python -m recortes.pipeline process VIDEO.mp4 --start 30 --end 480 --out ./saida --name jogo
 python -m recortes.pipeline download "https://youtu.be/..." --out ./baixados
+python -m recortes.pipeline download "https://youtu.be/..." --cookies-from-browser firefox
 ```

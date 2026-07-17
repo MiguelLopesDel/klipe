@@ -22,6 +22,9 @@ from . import pipeline as P  # noqa: E402
 
 CONFIG_PATH = Path(GLib.get_user_config_dir()) / "recortes" / "config.json"
 
+# Browsers yt-dlp can read live cookies from (--cookies-from-browser).
+BROWSERS = ["firefox", "chromium", "chrome", "brave", "edge", "vivaldi", "opera"]
+
 
 def _fmt(seconds: float) -> str:
     seconds = max(0.0, seconds)
@@ -85,6 +88,23 @@ class Window(Gtk.ApplicationWindow):
         self.dl_btn.connect("clicked", self.on_download)
         src.append(self.dl_btn)
         root.append(src)
+
+        # --- login row: use browser cookies for premium/members content ----
+        login = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.login_check = Gtk.CheckButton(label="Usar minha conta (login do navegador)")
+        self.login_check.set_active(bool(self.cfg.get("use_login", False)))
+        login.append(self.login_check)
+
+        self.browser_dd = Gtk.DropDown.new_from_strings(BROWSERS)
+        saved_browser = self.cfg.get("browser", "firefox")
+        if saved_browser in BROWSERS:
+            self.browser_dd.set_selected(BROWSERS.index(saved_browser))
+        login.append(self.browser_dd)
+
+        hint = Gtk.Label(label="cookies lidos ao vivo, não são salvos · use por sua conta e risco")
+        hint.add_css_class("dim-label")
+        login.append(hint)
+        root.append(login)
 
         # --- preview -------------------------------------------------------
         self.video = Gtk.Video()
@@ -282,12 +302,20 @@ class Window(Gtk.ApplicationWindow):
             self.log("Cole uma URL primeiro.")
             return
 
+        cookies = None
+        if self.login_check.get_active():
+            cookies = BROWSERS[self.browser_dd.get_selected()]
+        self.cfg["use_login"] = self.login_check.get_active()
+        self.cfg["browser"] = BROWSERS[self.browser_dd.get_selected()]
+        save_config(self.cfg)
+
         def job():
             try:
                 path = P.download_url(
                     url, self._tmp,
                     progress=self._ui_progress, log=self._ui_log,
                     should_cancel=self._cancelled,
+                    cookies_from_browser=cookies,
                 )
                 GLib.idle_add(lambda: (self.load_media(path), False)[1])
                 self._finish("Download concluído.")
