@@ -1,7 +1,8 @@
 # Flatpak manifest — throwaway packaging spike for WF-0014 (NOT the product).
 #
-# UNTESTED here (built on Debian without flatpak). Expect 1–2 iterations on Arch:
-# flatpak-builder prints the correct sha256 for each source — replace the TODO markers.
+# Checksums resolvidos empiricamente no Arch em 2026-07-17 (o flatpak-builder reportou
+# cada sha256 no 1º build; valores fixados abaixo). Versões: ffmpeg 7.1, x264 stable
+# (branch rolante), yt-dlp 2026.07.04, deno v2.9.3.
 #
 # Build & install on a clean Arch (see README.md):
 #   sudo pacman -S flatpak flatpak-builder && reboot
@@ -48,7 +49,9 @@ modules:
     sources:
       - type: archive
         url: https://code.videolan.org/videolan/x264/-/archive/stable/x264-stable.tar.bz2
-        sha256: TODO   # flatpak-builder informa o valor correto
+        sha256: 740126cb48549ca4e2f09b4ae13beed592d5b54744044e38f28662fd96d0ba56
+        # NB: "stable" é um branch rolante — se o VideoLAN mover o branch, este hash muda
+        # e o flatpak-builder informa o novo valor. Para o produto (WF-0007), fixar um commit.
   - name: ffmpeg
     buildsystem: autotools
     config-opts:
@@ -61,7 +64,7 @@ modules:
     sources:
       - type: archive
         url: https://ffmpeg.org/releases/ffmpeg-7.1.tar.xz
-        sha256: TODO
+        sha256: 40973d44970dbc83ef302b0609f2e74982be2d85916dd2ee7472d30678a7abe6
     # Registre `ffmpeg -buildconf` do binário resultante para o dossiê de licença/SBOM.
 
   # --- yt-dlp standalone (binário self-contained) ---------------------------
@@ -71,9 +74,9 @@ modules:
       - install -Dm755 yt-dlp /app/bin/yt-dlp
     sources:
       - type: file
-        url: https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp
-        sha256: TODO
-    # TODO: fixar uma versão específica (não "latest") e adicionar yt-dlp-ejs para
+        url: https://github.com/yt-dlp/yt-dlp/releases/download/2026.07.04/yt-dlp
+        sha256: 495be29ff4d9d4e9be7eabdfef225221e5d5282e77f2f505abc6dca80349f3fd
+    # Versão fixada em 2026.07.04 (build reproduzível). TODO: adicionar yt-dlp-ejs para
     # suporte completo ao YouTube (WF-0004). Deno abaixo é o runtime JS.
 
   # --- deno (runtime JS aprovado para o yt-dlp) -----------------------------
@@ -83,8 +86,8 @@ modules:
       - install -Dm755 deno /app/bin/deno
     sources:
       - type: archive
-        url: https://github.com/denoland/deno/releases/latest/download/deno-x86_64-unknown-linux-gnu.zip
-        sha256: TODO
+        url: https://github.com/denoland/deno/releases/download/v2.9.3/deno-x86_64-unknown-linux-gnu.zip
+        sha256: 8101865641cbede56f08ad19c0a67a87df84bce127fee0d3e3e1f7467717ffa6
 
   # --- o app (Python + GTK4, sem build; usa PyGObject do runtime GNOME) ------
   - name: recortes-spike
