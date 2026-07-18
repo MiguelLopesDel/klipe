@@ -394,9 +394,10 @@ def download_url(url: str, out_dir: os.PathLike | str,
                  cookies_from_browser: Optional[str] = None) -> Path:
     """Download `url` with yt-dlp into out_dir, return the final file path.
 
-    `cookies_from_browser` (e.g. "firefox", "chromium") reads the logged-in
-    session from that browser so subscriber/members-only/purchased content you
-    have access to can be downloaded. Cookies are read live and never stored.
+    `cookies_from_browser` (e.g. "firefox" or
+    "chrome+gnomekeyring:Default") reads the logged-in session from that
+    browser so subscriber/members-only/purchased content you have access to can
+    be downloaded. Cookies are read live and never stored.
     """
     ytdlp = _tool("yt-dlp")
     out_dir = Path(out_dir)
@@ -417,6 +418,7 @@ def download_url(url: str, out_dir: os.PathLike | str,
                             stderr=subprocess.STDOUT, text=True, bufsize=1)
 
     final_path: Optional[str] = None
+    cookie_key_missing = False
     stream_idx = -1
     label = "baixando"
     try:
@@ -456,8 +458,15 @@ def download_url(url: str, out_dir: os.PathLike | str,
             # Surface warnings/errors; hide routine extractor chatter.
             if line.startswith(("WARNING", "ERROR")):
                 log(line)
+                if "cannot decrypt v11 cookies: no key found" in line:
+                    cookie_key_missing = True
         rc = proc.wait()
         if rc != 0:
+            if cookie_key_missing:
+                raise RuntimeError(
+                    "yt-dlp não conseguiu descriptografar os cookies Chrome v11. "
+                    "Configure o perfil/chaveiro, por exemplo "
+                    "chrome+gnomekeyring:Default.")
             raise RuntimeError(f"yt-dlp terminou com código {rc}")
     finally:
         if proc.poll() is None:
@@ -502,7 +511,8 @@ def _main(argv: Optional[List[str]] = None) -> int:
     d.add_argument("url")
     d.add_argument("--out", default=".")
     d.add_argument("--cookies-from-browser", default=None,
-                   help="ex.: firefox, chromium, chrome, brave (login p/ Premium)")
+                   help=("ex.: firefox ou chrome+gnomekeyring:Default "
+                         "(login p/ Premium/membros)"))
 
     pr = sub.add_parser("probe", help="mostrar info do arquivo")
     pr.add_argument("input")

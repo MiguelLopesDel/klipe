@@ -18,8 +18,8 @@ import gi
 gi.require_version("Gtk", "4.0")
 from gi.repository import Gio, GLib, Gtk  # noqa: E402
 
-from . import deps  # noqa: E402
-from . import pipeline as P  # noqa: E402
+import deps  # noqa: E402
+import pipeline as P  # noqa: E402
 
 CONFIG_PATH = Path(GLib.get_user_config_dir()) / "klipe" / "config.json"
 
@@ -102,8 +102,22 @@ class Window(Gtk.ApplicationWindow):
             self.browser_dd.set_selected(BROWSERS.index(saved_browser))
         login.append(self.browser_dd)
 
-        hint = Gtk.Label(label="cookies lidos ao vivo, não são salvos · use por sua conta e risco")
+        login.append(Gtk.Label(label="Perfil/chaveiro:", xalign=0))
+        self.browser_options = Gtk.Entry()
+        self.browser_options.set_width_chars(25)
+        self.browser_options.set_text(self.cfg.get("browser_options", ""))
+        self.browser_options.set_placeholder_text("+gnomekeyring:Default")
+        self.browser_options.set_tooltip_text(
+            "Opcional. No Chrome/Linux, use por exemplo "
+            "+gnomekeyring:Default. Deixe vazio para a detecção automática.")
+        login.append(self.browser_options)
+
+        hint = Gtk.Label(
+            label="cookies lidos ao vivo, não são salvos · Chrome/Linux: +gnomekeyring:Default")
         hint.add_css_class("dim-label")
+        hint.set_wrap(True)
+        hint.set_xalign(0)
+        hint.set_hexpand(True)
         login.append(hint)
         root.append(login)
 
@@ -416,11 +430,20 @@ class Window(Gtk.ApplicationWindow):
         if not self.ensure_deps(need, "Para baixar, faltam dependências:"):
             return
 
+        browser = BROWSERS[self.browser_dd.get_selected()]
+        browser_options = self.browser_options.get_text().strip()
+        if (self.login_check.get_active() and browser_options
+                and not browser_options.startswith(("+", ":"))):
+            self.log("Perfil/chaveiro deve começar com '+' ou ':'. "
+                     "Exemplo: +gnomekeyring:Default")
+            return
+
         cookies = None
         if self.login_check.get_active():
-            cookies = BROWSERS[self.browser_dd.get_selected()]
+            cookies = browser + browser_options
         self.cfg["use_login"] = self.login_check.get_active()
-        self.cfg["browser"] = BROWSERS[self.browser_dd.get_selected()]
+        self.cfg["browser"] = browser
+        self.cfg["browser_options"] = browser_options
         save_config(self.cfg)
 
         def job():

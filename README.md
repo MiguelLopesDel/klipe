@@ -25,16 +25,16 @@ sudo pacman -S gtk4 python-gobject \
 Na raiz do repositório:
 
 ```bash
-python -m klipe
+python main.py
 # ou
-./klipe/run.sh
+./run.sh
 ```
 
 Na primeira vez, se faltar alguma dependência o próprio Klipe avisa e oferece
 instalar (via `pacman`). Para conferir a qualquer momento:
 
 ```bash
-python -m klipe.deps
+python deps.py
 ```
 
 ## Como usar
@@ -42,8 +42,10 @@ python -m klipe.deps
 1. **Abrir arquivo…** ou colar uma URL e clicar **Baixar**.
    - Para baixar conteúdo **Premium / de membros / que você comprou**, marque
      **Usar minha conta (login do navegador)** e escolha o navegador onde você
-     está logado. Os cookies são lidos ao vivo (nada é salvo). Use com bom senso
-     — automatizar download pode violar os termos do serviço.
+     está logado. Para Chrome no Linux, informe em **Perfil/chaveiro** o perfil
+     e o chaveiro corretos — por exemplo, `+gnomekeyring:Default`. Os cookies
+     são lidos ao vivo (nada é salvo). Use com bom senso — automatizar download
+     pode violar os termos do serviço.
 2. Use os controles do player para navegar; clique **Marcar início** e **Marcar
    fim** nos pontos desejados (ou **Seleção inteira** para o vídeo todo).
 3. Ajuste, se quiser: **Limite (MiB)** (padrão 10 = Discord grátis), **Nome base**,
@@ -68,8 +70,9 @@ python -m klipe.deps
 O núcleo funciona por linha de comando, útil para testar/roteirizar:
 
 ```bash
-python -m klipe.pipeline probe   VIDEO.mp4
-python -m klipe.pipeline process VIDEO.mp4 --start 30 --end 480 --out ./saida --name jogo
-python -m klipe.pipeline download "https://youtu.be/..." --out ./baixados
-python -m klipe.pipeline download "https://youtu.be/..." --cookies-from-browser firefox
+python pipeline.py probe   VIDEO.mp4
+python pipeline.py process VIDEO.mp4 --start 30 --end 480 --out ./saida --name jogo
+python pipeline.py download "https://youtu.be/..." --out ./baixados
+python pipeline.py download "https://youtu.be/..." --cookies-from-browser firefox
+python pipeline.py download "https://youtu.be/..." --cookies-from-browser "chrome+gnomekeyring:Default"
 ```

@@ -162,7 +162,7 @@ def print_terminal_instructions(deps: List[Dep], file=sys.stderr) -> None:
 
 
 if __name__ == "__main__":
-    # `python -m klipe.deps` — quick status report.
+    # `python deps.py` — quick status report.
     for d in ALL_DEPS:
         mark = "ok " if d.ok() else "FALTA"
         print(f"[{mark}] {d.label:24s} — {d.purpose}")
