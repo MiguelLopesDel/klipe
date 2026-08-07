@@ -11,6 +11,7 @@ Network calls block, so `check()` must run off the UI thread.
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -63,28 +64,43 @@ def _out(*args: str, timeout: int = 15) -> str | None:
     return r.stdout.strip() if r.returncode == 0 else None
 
 
+# (needles, plain-words replacement). Matched against the whole of git's
+# stderr, because the line git marks "fatal:" is usually its vaguest one
+# ("Could not read from remote repository") while the actual cause sits in a
+# line above it ("Permission denied (publickey)").
+_FRIENDLY = (
+    (("could not resolve host", "connection timed out", "network is unreachable",
+      "connection refused", "temporary failure in name resolution"),
+     "sem conexão com o servidor"),
+    # Checked before the credentials case: when git does name it, that is the
+    # real answer, and the server would otherwise just ask us to log in.
+    (("repository not found", "does not appear to be a git repository"),
+     "o repositório de origem não existe mais"),
+    (("untracked working tree files would be overwritten",
+      "local changes to the following files would be overwritten"),
+     "há arquivos na pasta de instalação que a atualização precisa substituir"),
+    # Anonymously, GitHub cannot tell "private" from "deleted" — it asks for a
+    # login either way — so the message has to allow for both.
+    (("permission denied", "authentication failed", "terminal prompts disabled",
+      "could not read username", "invalid username or token",
+      "host key verification failed"),
+     "sem acesso ao repositório (falta chave SSH ou login, ou ele não existe)"),
+)
+
+
 def _error_line(proc: subprocess.CompletedProcess, fallback: str) -> str:
-    """The useful line out of git's stderr. Git wraps the real cause in advice
-    ("Please make sure you have the correct access rights…"), so prefer the
-    line it marked as the failure over the first or last one."""
+    """The useful part of git's stderr, in words that mean something."""
+    blob = proc.stderr.lower()
+    for needles, message in _FRIENDLY:
+        if any(n in blob for n in needles):
+            return message
+    # Nothing recognised: git's own summary line beats its trailing advice.
     lines = [ln.strip() for ln in proc.stderr.splitlines() if ln.strip()]
     for prefix in ("fatal: ", "error: "):
         for line in lines:
             if line.startswith(prefix):
-                return _friendly(line[len(prefix):])
-    return _friendly(lines[0] if lines else fallback)
-
-
-def _friendly(msg: str) -> str:
-    """Translate the two git failures a user actually hits into plain words."""
-    low = msg.lower()
-    if ("terminal prompts disabled" in low or "authentication failed" in low
-            or "permission denied" in low):
-        return "sem acesso ao repositório (é privado ou pede login)"
-    if ("could not resolve host" in low or "connection timed out" in low
-            or "network is unreachable" in low or "connection refused" in low):
-        return "sem conexão com o servidor"
-    return msg
+                return line[len(prefix):]
+    return lines[0] if lines else fallback
 
 
 def _branch() -> str | None:
@@ -101,6 +117,12 @@ def _remote_ref(branch: str) -> str | None:
     if _out("rev-parse", "--verify", "--quiet", f"origin/{branch}"):
         return f"origin/{branch}"
     return None
+
+
+def _https_url(url: str) -> str | None:
+    """The anonymous HTTPS equivalent of an SSH remote, or None if it isn't one."""
+    m = re.match(r"^(?:ssh://)?git@([^:/]+)[:/](.+?)(?:\.git)?/?$", url.strip())
+    return f"https://{m.group(1)}/{m.group(2)}.git" if m else None
 
 
 # --- public API --------------------------------------------------------------
@@ -120,6 +142,46 @@ def current_revision() -> str:
     return _out("rev-parse", "--short", "HEAD") or "desconhecida"
 
 
+_last_ref: str | None = None      # ref resolved by the most recent _fetch()
+
+
+def _fetch(branch: str) -> tuple[bool, str, str]:
+    """Fetch `branch` and return (ok, ref-to-compare-against, error).
+
+    Reading a public repo needs no credentials, but a checkout cloned over SSH
+    asks for a key anyway — which is why a developer's own copy could fail to
+    check for updates while every installed copy was fine. So when the
+    configured remote is refused, this retries anonymously over HTTPS.
+    """
+    global _last_ref
+    attempts = [(["origin", branch], lambda: _remote_ref(branch))]
+    origin_url = _out("remote", "get-url", "origin") or ""
+    alt = _https_url(origin_url)
+    if alt:
+        attempts.append(([alt, branch], lambda: "FETCH_HEAD"))
+
+    error = "falha ao contatar o servidor"
+    for args, resolve in attempts:
+        try:
+            done = _git("fetch", "--quiet", *args, timeout=FETCH_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            error = "a busca por atualizações demorou demais"
+            continue
+        except (OSError, subprocess.SubprocessError) as exc:
+            error = str(exc)
+            continue
+        if done.returncode != 0:
+            error = _error_line(done, error)
+            continue
+        ref = resolve()
+        if ref is None:
+            error = f"origin/{branch} não existe"
+            continue
+        _last_ref = ref
+        return True, ref, ""
+    return False, "", error
+
+
 def check() -> Status:
     """Fetch from origin and report how far behind we are. Blocks on network."""
     if not enabled():
@@ -129,18 +191,9 @@ def check() -> Status:
     if branch is None:
         return Status(error="HEAD desanexado nesta cópia")
 
-    try:
-        fetched = _git("fetch", "--quiet", "origin", branch, timeout=FETCH_TIMEOUT)
-    except subprocess.TimeoutExpired:
-        return Status(error="a busca por atualizações demorou demais")
-    except (OSError, subprocess.SubprocessError) as exc:
-        return Status(error=str(exc))
-    if fetched.returncode != 0:
-        return Status(error=_error_line(fetched, "falha ao contatar o servidor"))
-
-    ref = _remote_ref(branch)
-    if ref is None:
-        return Status(error=f"origin/{branch} não existe")
+    ok, ref, error = _fetch(branch)
+    if not ok:
+        return Status(error=error)
 
     count = _out("rev-list", "--count", f"HEAD..{ref}")
     behind = int(count) if count and count.isdigit() else 0
@@ -161,6 +214,15 @@ def _blocked_reason(ref: str) -> str:
     # successful run gives "" and a diverged history gives None.
     if _out("merge-base", "--is-ancestor", "HEAD", ref) is None:
         return "esta cópia tem commits que não estão no servidor"
+    # Untracked files are otherwise none of our business, but git refuses the
+    # merge when an incoming commit adds a file that already sits there loose.
+    # Saying so now beats failing after the user clicks Atualizar.
+    incoming = set((_out("diff", "--name-only", f"HEAD..{ref}") or "").split("\n"))
+    loose = set((_out("ls-files", "--others", "--exclude-standard") or "").split("\n"))
+    clash = sorted(f for f in incoming & loose if f)
+    if clash:
+        return ("a atualização substituiria arquivos soltos na pasta: "
+                + ", ".join(clash[:3]) + ("…" if len(clash) > 3 else ""))
     return ""
 
 
@@ -170,8 +232,10 @@ def apply() -> tuple[bool, str]:
     Returns (ok, detail) — the new short revision on success, the reason
     otherwise.
     """
+    # Whatever check() just fetched, including the anonymous-HTTPS FETCH_HEAD:
+    # re-resolving here would silently compare against a stale origin/<branch>.
     branch = _branch()
-    ref = _remote_ref(branch) if branch else None
+    ref = _last_ref or (_remote_ref(branch) if branch else None)
     if ref is None:
         return False, "não foi possível identificar a versão remota"
 
