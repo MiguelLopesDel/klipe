@@ -67,6 +67,9 @@ class Window(Gtk.ApplicationWindow):
         self.cancel_event: threading.Event | None = None
         self.worker: threading.Thread | None = None
         self.update_applied = False
+        self.encoders: list = []          # filled by the background probe
+        self.backend_keys = ["cpu"]
+        self._syncing = False             # True while we rewrite the dropdown
         self._tmp = Path(tempfile.mkdtemp(prefix="klipe-"))
 
         root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
@@ -194,6 +197,31 @@ class Window(Gtk.ApplicationWindow):
         self.quality_check = Gtk.CheckButton(label="Máxima qualidade (mais lento)")
         self.quality_check.set_active(bool(self.cfg.get("max_quality", False)))
         grid.attach(self.quality_check, 1, 3, 2, 1)
+
+        # --- codec + processing backend ------------------------------------
+        grid.attach(Gtk.Label(label="Codec:", xalign=0), 0, 4, 1, 1)
+        self.codec_keys = list(P.CODECS)
+        self.codec_dd = Gtk.DropDown.new_from_strings(
+            [P.CODECS[k][0] for k in self.codec_keys])
+        saved_codec = self.cfg.get("codec", "h264")
+        if saved_codec in self.codec_keys:
+            self.codec_dd.set_selected(self.codec_keys.index(saved_codec))
+        self.codec_dd.connect("notify::selected", self.on_codec_changed)
+        grid.attach(self.codec_dd, 1, 4, 1, 1)
+
+        self.codec_note = Gtk.Label(xalign=0, wrap=True, hexpand=True)
+        self.codec_note.add_css_class("dim-label")
+        grid.attach(self.codec_note, 2, 4, 1, 1)
+
+        grid.attach(Gtk.Label(label="Processamento:", xalign=0), 0, 5, 1, 1)
+        self.backend_dd = Gtk.DropDown.new_from_strings([P.BACKENDS["cpu"]])
+        self.backend_dd.connect("notify::selected", self.on_backend_changed)
+        grid.attach(self.backend_dd, 1, 5, 1, 1)
+
+        self.backend_note = Gtk.Label(
+            label="procurando aceleração por GPU…", xalign=0, wrap=True, hexpand=True)
+        self.backend_note.add_css_class("dim-label")
+        grid.attach(self.backend_note, 2, 5, 1, 1)
         root.append(grid)
 
         # --- action + progress --------------------------------------------
@@ -225,6 +253,76 @@ class Window(Gtk.ApplicationWindow):
         # Check optional runtime tools once the window is up.
         GLib.idle_add(self.check_startup_deps)
         self.start_update_check()
+        self.update_notes()
+        self.start_encoder_probe()
+
+    # --- codec / backend selection ----------------------------------------
+
+    def _selected(self, dropdown: Gtk.DropDown, keys: list, default: str) -> str:
+        idx = dropdown.get_selected()
+        return keys[idx] if 0 <= idx < len(keys) else default
+
+    def start_encoder_probe(self) -> None:
+        """Find the usable encoders off the UI thread: the probe runs real
+        one-second test encodes, so it costs a couple of seconds."""
+        def worker():
+            try:
+                found = P.available_encoders()
+            except Exception as exc:  # noqa: BLE001 — a failed probe means "CPU only"
+                found = []
+                self._ui_log(f"Não deu para detectar os encoders: {exc}")
+            GLib.idle_add(lambda: (self.set_encoders(found), False)[1])
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def set_encoders(self, found: list) -> None:
+        self.encoders = found
+        self.refresh_backends()
+
+    def refresh_backends(self) -> None:
+        """Offer only the backends that can actually encode the chosen codec."""
+        codec = self._selected(self.codec_dd, self.codec_keys, "h264")
+        keys = [b for b in P.BACKENDS
+                if any(e.codec == codec and e.backend == b for e in self.encoders)]
+        if not keys:
+            keys = ["cpu"]
+        wanted = self.cfg.get("backend", "cpu")
+        self.backend_keys = keys
+        # Repopulating fires notify::selected. Those are our own writes, not the
+        # user's: persisting them would let a codec that only runs on the CPU
+        # erase a GPU preference that is still valid for the other codecs.
+        self._syncing = True
+        try:
+            self.backend_dd.set_model(
+                Gtk.StringList.new([P.BACKENDS[k] for k in keys]))
+            self.backend_dd.set_selected(keys.index(wanted) if wanted in keys else 0)
+        finally:
+            self._syncing = False
+        self.update_notes()
+
+    def update_notes(self) -> None:
+        codec = self._selected(self.codec_dd, self.codec_keys, "h264")
+        self.codec_note.set_text(P.CODECS[codec][1])
+        if not self.encoders:
+            return
+        gpus = [P.BACKENDS[k] for k in self.backend_keys if k != "cpu"]
+        if gpus:
+            self.backend_note.set_text("disponível: " + ", ".join(gpus))
+        else:
+            self.backend_note.set_text(
+                f"nenhuma GPU desta máquina faz {P.CODECS[codec][0]} — só CPU")
+
+    def on_codec_changed(self, *_a) -> None:
+        self.cfg["codec"] = self._selected(self.codec_dd, self.codec_keys, "h264")
+        save_config(self.cfg)
+        self.refresh_backends()
+
+    def on_backend_changed(self, *_a) -> None:
+        if self._syncing:
+            return
+        self.cfg["backend"] = self._selected(self.backend_dd, self.backend_keys, "cpu")
+        save_config(self.cfg)
+        self.update_notes()
 
     # --- self-update ------------------------------------------------------
 
@@ -574,9 +672,15 @@ class Window(Gtk.ApplicationWindow):
         out_dir = self.out_dir
         src = self.input_path
 
+        codec = self._selected(self.codec_dd, self.codec_keys, "h264")
+        backend = self._selected(self.backend_dd, self.backend_keys, "cpu")
+
         self.cfg["size_limit_mib"] = self.limit_spin.get_value()
         self.cfg["max_quality"] = self.quality_check.get_active()
         self.cfg["last_output_dir"] = str(out_dir)
+        # codec/backend are persisted by their own handlers — writing the
+        # effective values here would overwrite a preference the current codec
+        # merely happens not to support.
         save_config(self.cfg)
 
         def job():
@@ -584,6 +688,7 @@ class Window(Gtk.ApplicationWindow):
                 outs = P.process_clip(
                     src, start, end, out_dir, base,
                     limit=limit, preset=preset,
+                    codec=codec, backend=backend,
                     progress=self._ui_progress, log=self._ui_log,
                     should_cancel=self._cancelled,
                 )

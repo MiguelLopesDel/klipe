@@ -32,9 +32,13 @@ from typing import Callable, List, Optional, Tuple
 
 DISCORD_LIMIT_BYTES = 10 * 1024 * 1024   # 10 MiB, Discord free tier
 MAX_PART_SECONDS = 360                    # 6 min
-DEFAULT_PRESET = "medium"                 # good speed/quality for testing
-QUALITY_PRESET = "slow"                   # "max quality" toggle
-CRF = 20                                  # quality-first first pass
+
+# Abstract quality tiers. Each encoder maps them onto its own preset vocabulary
+# (libx264 has "medium"/"slow", NVENC has p1..p7, VAAPI has none at all).
+DEFAULT_PRESET = "balanced"
+QUALITY_PRESET = "quality"                # "max quality" toggle
+
+PROBE_TIMEOUT = 20                        # seconds for one encoder smoke test
 
 
 def margin_bytes(limit: int) -> int:
@@ -90,6 +94,202 @@ def _tool(name: str) -> str:
             f"(Arch: sudo pacman -S {'yt-dlp' if name == 'yt-dlp' else 'ffmpeg'})."
         )
     return path
+
+
+# --- encoders: codec x backend ------------------------------------------------
+
+# Codec -> (label, what it costs you). The whole point of Klipe is a file that
+# Discord plays inline, and that is H.264 + AAC. The denser codecs buy real
+# quality at 10 MiB but Discord often falls back to "download this attachment",
+# so the trade-off is stated wherever the choice is offered.
+CODECS = {
+    "h264": ("H.264", "toca em qualquer lugar — o Discord exibe direto na conversa"),
+    "hevc": ("H.265 / HEVC", "~30% menor que H.264, mas o Discord costuma não exibir inline"),
+    "av1": ("AV1", "o menor de todos; lento na CPU e com preview limitado no Discord"),
+}
+
+BACKENDS = {
+    "cpu": "CPU",
+    "nvenc": "GPU NVIDIA (NVENC)",
+    "vaapi": "GPU AMD/Intel (VAAPI)",
+    "qsv": "GPU Intel (QuickSync)",
+    "amf": "GPU AMD (AMF)",
+}
+
+# Render nodes tried when opening a VAAPI session, in order.
+VAAPI_DEVICES = ("/dev/dri/renderD128", "/dev/dri/renderD129")
+
+
+def _cbr(kbps: int) -> List[str]:
+    return ["-b:v", f"{kbps}k", "-maxrate", f"{kbps}k", "-bufsize", f"{kbps * 2}k"]
+
+
+@dataclass(frozen=True)
+class Encoder:
+    """One usable way to encode: a codec on a backend, plus how to drive it."""
+    codec: str
+    backend: str
+    name: str                              # the ffmpeg encoder name
+    presets: dict                          # quality tier -> ffmpeg args
+    quality: List[str]                     # constant-quality args (pass A)
+    rate: Callable[[int], List[str]]       # kbps -> rate-control args (pass B)
+    two_pass: bool = False                 # supports ffmpeg's log-file 2-pass
+    hw_frames: bool = False                # needs frames uploaded to the GPU
+
+    @property
+    def key(self) -> str:
+        return f"{self.codec}/{self.backend}"
+
+    @property
+    def label(self) -> str:
+        return f"{CODECS[self.codec][0]} — {BACKENDS[self.backend]}"
+
+
+# Only the software encoders do a true 2-pass: the hardware ones have no
+# log-file mode, so they hit the size target with capped single-pass CBR.
+ENCODERS: List[Encoder] = [
+    Encoder("h264", "cpu", "libx264",
+            {"balanced": ["-preset", "medium"], "quality": ["-preset", "slow"]},
+            ["-crf", "20"], lambda k: ["-b:v", f"{k}k"], two_pass=True),
+    Encoder("hevc", "cpu", "libx265",
+            {"balanced": ["-preset", "medium"], "quality": ["-preset", "slow"]},
+            ["-crf", "24"], lambda k: ["-b:v", f"{k}k"], two_pass=True),
+    Encoder("av1", "cpu", "libsvtav1",
+            {"balanced": ["-preset", "8"], "quality": ["-preset", "6"]},
+            ["-crf", "30"], lambda k: ["-b:v", f"{k}k"], two_pass=True),
+
+    # NVENC: -multipass fullres buys back most of what the missing 2-pass costs.
+    Encoder("h264", "nvenc", "h264_nvenc",
+            {"balanced": ["-preset", "p4"],
+             "quality": ["-preset", "p6", "-tune", "hq"]},
+            ["-rc", "vbr", "-cq", "23", "-b:v", "0"],
+            lambda k: ["-rc", "cbr", "-multipass", "fullres", *_cbr(k)]),
+    Encoder("hevc", "nvenc", "hevc_nvenc",
+            {"balanced": ["-preset", "p4"],
+             "quality": ["-preset", "p6", "-tune", "hq"]},
+            ["-rc", "vbr", "-cq", "25", "-b:v", "0"],
+            lambda k: ["-rc", "cbr", "-multipass", "fullres", *_cbr(k)]),
+    Encoder("av1", "nvenc", "av1_nvenc",
+            {"balanced": ["-preset", "p4"],
+             "quality": ["-preset", "p6", "-tune", "hq"]},
+            ["-rc", "vbr", "-cq", "27", "-b:v", "0"],
+            lambda k: ["-rc", "cbr", "-multipass", "fullres", *_cbr(k)]),
+
+    Encoder("h264", "vaapi", "h264_vaapi", {"balanced": [], "quality": []},
+            ["-rc_mode", "CQP", "-qp", "24"],
+            lambda k: ["-rc_mode", "CBR", *_cbr(k)], hw_frames=True),
+    Encoder("hevc", "vaapi", "hevc_vaapi", {"balanced": [], "quality": []},
+            ["-rc_mode", "CQP", "-qp", "26"],
+            lambda k: ["-rc_mode", "CBR", *_cbr(k)], hw_frames=True),
+    Encoder("av1", "vaapi", "av1_vaapi", {"balanced": [], "quality": []},
+            ["-rc_mode", "CQP", "-qp", "28"],
+            lambda k: ["-rc_mode", "CBR", *_cbr(k)], hw_frames=True),
+
+    Encoder("h264", "qsv", "h264_qsv",
+            {"balanced": ["-preset", "medium"], "quality": ["-preset", "slower"]},
+            ["-global_quality", "24"], _cbr),
+    Encoder("hevc", "qsv", "hevc_qsv",
+            {"balanced": ["-preset", "medium"], "quality": ["-preset", "slower"]},
+            ["-global_quality", "26"], _cbr),
+    Encoder("av1", "qsv", "av1_qsv",
+            {"balanced": ["-preset", "medium"], "quality": ["-preset", "slower"]},
+            ["-global_quality", "28"], _cbr),
+
+    Encoder("h264", "amf", "h264_amf",
+            {"balanced": ["-quality", "balanced"], "quality": ["-quality", "quality"]},
+            ["-rc", "cqp", "-qp_i", "24", "-qp_p", "24"],
+            lambda k: ["-rc", "cbr", *_cbr(k)]),
+    Encoder("hevc", "amf", "hevc_amf",
+            {"balanced": ["-quality", "balanced"], "quality": ["-quality", "quality"]},
+            ["-rc", "cqp", "-qp_i", "26", "-qp_p", "26"],
+            lambda k: ["-rc", "cbr", *_cbr(k)]),
+    Encoder("av1", "amf", "av1_amf",
+            {"balanced": ["-quality", "balanced"], "quality": ["-quality", "quality"]},
+            ["-rc", "cqp", "-qp_i", "28", "-qp_p", "28"],
+            lambda k: ["-rc", "cbr", *_cbr(k)]),
+]
+
+
+# --- encoder detection -------------------------------------------------------
+
+_compiled: Optional[set] = None
+_probed: dict = {}
+_vaapi_dev: Optional[str] = None
+
+
+def _compiled_encoders() -> set:
+    """Encoder names this ffmpeg build knows about. Cheap: one ffmpeg call."""
+    global _compiled
+    if _compiled is None:
+        names: set = set()
+        try:
+            out = subprocess.run([_tool("ffmpeg"), "-hide_banner", "-encoders"],
+                                 capture_output=True, text=True, timeout=PROBE_TIMEOUT)
+            for line in out.stdout.splitlines():
+                parts = line.split()
+                if len(parts) >= 2 and parts[0].startswith("V"):
+                    names.add(parts[1])
+        except (OSError, subprocess.SubprocessError, ToolMissing):
+            pass
+        _compiled = names
+    return _compiled
+
+
+def _smoke_test(enc: Encoder) -> bool:
+    """Actually encode a second of test video with it.
+
+    Being compiled in says nothing about the hardware being present — an
+    ffmpeg with av1_nvenc on a GPU without an AV1 engine reports "No capable
+    devices found" only when you try. The test frame is 640x480 rather than
+    something tiny because some encoders reject undersized input and would
+    look broken for the wrong reason.
+    """
+    global _vaapi_dev
+    for dev in (VAAPI_DEVICES if enc.hw_frames else (None,)):
+        cmd = [_tool("ffmpeg"), "-hide_banner", "-loglevel", "error"]
+        if dev:
+            cmd += ["-vaapi_device", dev]
+        cmd += ["-f", "lavfi", "-i", "testsrc=size=640x480:rate=30:duration=1"]
+        if enc.hw_frames:
+            cmd += ["-vf", "format=nv12,hwupload"]
+        cmd += ["-c:v", enc.name, "-f", "null", "-"]
+        try:
+            proc = subprocess.run(cmd, capture_output=True, timeout=PROBE_TIMEOUT)
+        except (OSError, subprocess.SubprocessError, ToolMissing):
+            continue
+        if proc.returncode == 0:
+            if dev:
+                _vaapi_dev = dev
+            return True
+    return False
+
+
+def available_encoders() -> List[Encoder]:
+    """Every codec/backend combination that runs on this machine. Results are
+    cached, but the first call spends a second or two probing."""
+    out = []
+    compiled = _compiled_encoders()
+    for enc in ENCODERS:
+        if enc.name not in compiled:
+            continue
+        if enc.key not in _probed:
+            _probed[enc.key] = _smoke_test(enc)
+        if _probed[enc.key]:
+            out.append(enc)
+    return out
+
+
+def pick_encoder(codec: str, backend: str, log: LogCB = _noop_log) -> Encoder:
+    """Resolve a request to something that actually runs, degrading from the
+    asked-for backend to the same codec on CPU, and finally to H.264 on CPU."""
+    by_key = {e.key: e for e in available_encoders()}
+    wanted = f"{codec}/{backend}"
+    for key in (wanted, f"{codec}/cpu", "h264/cpu"):
+        if key in by_key:
+            if key != wanted:
+                log(f"{wanted} indisponível nesta máquina — usando {key}.")
+            return by_key[key]
+    raise ToolMissing("nenhum encoder de vídeo utilizável foi encontrado.")
 
 
 # --- probing -----------------------------------------------------------------
@@ -215,7 +415,9 @@ def _run_ffmpeg(args: List[str], total_us: float,
                                                "total_size=", "out_time",
                                                "dup_frames=", "drop_frames=",
                                                "speed=", "progress=",
-                                               "stream_", "max_bitrate")):
+                                               "stream_", "max_bitrate",
+                                               # SVT-AV1 greets on every pass.
+                                               "Svt[info]:")):
                 log(line.rstrip())
         rc = proc.wait()
         if rc != 0:
@@ -227,40 +429,80 @@ def _run_ffmpeg(args: List[str], total_us: float,
 
 # --- encoding one part -------------------------------------------------------
 
-def _common_out_args(info: MediaInfo, height: int) -> List[str]:
+def _preset_args(enc: Encoder, preset: str) -> List[str]:
+    """Map a quality tier onto this encoder's presets, tolerating the libx264
+    preset names older callers passed in."""
+    if preset in enc.presets:
+        return enc.presets[preset]
+    tier = "quality" if preset in ("slow", "slower", "veryslow") else "balanced"
+    return enc.presets[tier]
+
+
+def _input_args(enc: Encoder) -> List[str]:
+    return ["-vaapi_device", _vaapi_dev] if (enc.hw_frames and _vaapi_dev) else []
+
+
+def _video_filter(enc: Encoder, height: int) -> str:
+    """Scaling stays in software for every backend, and the frames are uploaded
+    afterwards when the encoder wants them on the GPU. A fully hardware filter
+    chain would need a different scaler per backend and save little: the encode
+    dominates, not the scale."""
+    chain = f"scale=-2:{height}:flags=lanczos"
+    return chain + ",format=nv12,hwupload" if enc.hw_frames else chain
+
+
+def _common_out_args(info: MediaInfo, height: int, enc: Encoder) -> List[str]:
     args = ["-map", "0:v:0"]
     if info.has_audio:
         args += ["-map", "0:a:0"]
-    args += ["-sn", "-dn",
-             "-vf", f"scale=-2:{height}:flags=lanczos",
-             "-pix_fmt", "yuv420p",
-             "-movflags", "+faststart"]
+    args += ["-sn", "-dn", "-vf", _video_filter(enc, height)]
+    if not enc.hw_frames:
+        # VAAPI frames live on the GPU as nv12 already; naming a software pixel
+        # format there breaks the chain instead of converting it.
+        args += ["-pix_fmt", "yuv420p"]
+    args += ["-movflags", "+faststart"]
     return args
 
 
 def encode_part(input_path: Path, part: Part, out_path: Path,
                 info: MediaInfo, limit: int, preset: str,
                 progress: ProgressCB, should_cancel: CancelCB,
-                log: LogCB) -> None:
-    """Quality-first encode; re-compress with 2-pass only if over the limit."""
+                log: LogCB, encoder: Optional[Encoder] = None) -> None:
+    """Quality-first encode; re-compress to fit only if over the limit."""
+    enc = encoder or pick_encoder("h264", "cpu", log)
     budget = limit - margin_bytes(limit)
     total_us = part.length * 1_000_000
 
     cap_h = min(1080, info.height) if info.height else 1080
     cap_h -= cap_h % 2
 
-    # Pass A: high-quality CRF at (capped) source resolution.
+    # Pass A: constant quality at (capped) source resolution.
     def prog_a(frac: float, _l: str) -> None:
         progress(0.5 * frac, "qualidade máxima")
 
-    crf_args = ["-ss", f"{part.start:.3f}", "-i", str(input_path),
+    def quality_pass(e: Encoder) -> None:
+        args = [*_input_args(e),
+                "-ss", f"{part.start:.3f}", "-i", str(input_path),
                 "-t", f"{part.length:.3f}",
-                "-c:v", "libx264", "-preset", preset, "-crf", str(CRF),
-                *_common_out_args(info, cap_h),
+                "-c:v", e.name, *_preset_args(e, preset), *e.quality,
+                *_common_out_args(info, cap_h, e),
                 "-c:a", "aac", "-b:a", "128k",
                 "-y", str(out_path)]
-    log(f"Parte {part.index}/{part.total}: codificando em qualidade máxima…")
-    _run_ffmpeg(crf_args, total_us, prog_a, should_cancel, log)
+        _run_ffmpeg(args, total_us, prog_a, should_cancel, log)
+
+    log(f"Parte {part.index}/{part.total}: codificando em qualidade máxima "
+        f"({enc.label})…")
+    try:
+        quality_pass(enc)
+    except RuntimeError as exc:
+        # A hardware encoder can pass the startup probe and still die on real
+        # input (busy session, driver hiccup, unsupported resolution). Finish
+        # the job on the CPU rather than losing it.
+        if enc.backend == "cpu":
+            raise
+        log(f"O encoder {enc.name} falhou ({exc}) — refazendo na CPU.")
+        enc = pick_encoder(enc.codec, "cpu", log)
+        quality_pass(enc)
 
     size = out_path.stat().st_size
     if size <= limit:
@@ -268,43 +510,54 @@ def encode_part(input_path: Path, part: Part, out_path: Path,
         progress(1.0, "pronto")
         return
 
-    # Pass B: size-targeted 2-pass, resolution down the ladder.
+    # Pass B: size-targeted, resolution down the ladder.
     v_kbps, a_kbps, height = target_encode(part.length, budget, info.height)
     log(f"Parte {part.index}: {size/1024/1024:.2f} MiB excede o limite — "
         f"comprimindo p/ ~{height}p, vídeo {v_kbps}k / áudio {a_kbps}k…")
 
-    passlog = str(out_path.with_suffix(".2pass"))
-    base_in = ["-ss", f"{part.start:.3f}", "-i", str(input_path),
+    base_in = [*_input_args(enc),
+               "-ss", f"{part.start:.3f}", "-i", str(input_path),
                "-t", f"{part.length:.3f}"]
+    audio_args = ["-c:a", "aac", "-b:a", f"{a_kbps}k"] if info.has_audio else []
 
-    def prog_b1(frac: float, _l: str) -> None:
-        progress(0.5 + 0.25 * frac, "comprimindo (passo 1/2)")
+    if not enc.two_pass:
+        # Hardware encoders have no log-file 2-pass: capped CBR in one go.
+        def prog_b(frac: float, _l: str) -> None:
+            progress(0.5 + 0.5 * frac, "comprimindo")
 
-    def prog_b2(frac: float, _l: str) -> None:
-        progress(0.75 + 0.25 * frac, "comprimindo (passo 2/2)")
+        single = [*base_in,
+                  "-c:v", enc.name, *_preset_args(enc, preset), *enc.rate(v_kbps),
+                  *_common_out_args(info, height, enc),
+                  *audio_args, "-y", str(out_path)]
+        _run_ffmpeg(single, total_us, prog_b, should_cancel, log)
+    else:
+        def prog_b1(frac: float, _l: str) -> None:
+            progress(0.5 + 0.25 * frac, "comprimindo (passo 1/2)")
 
-    try:
-        pass1 = [*base_in,
-                 "-c:v", "libx264", "-preset", preset, "-b:v", f"{v_kbps}k",
-                 "-vf", f"scale=-2:{height}:flags=lanczos", "-pix_fmt", "yuv420p",
-                 "-pass", "1", "-passlogfile", passlog,
-                 "-an", "-f", "mp4", "-y", os.devnull]
-        _run_ffmpeg(pass1, total_us, prog_b1, should_cancel, log)
+        def prog_b2(frac: float, _l: str) -> None:
+            progress(0.75 + 0.25 * frac, "comprimindo (passo 2/2)")
 
-        pass2 = [*base_in,
-                 "-c:v", "libx264", "-preset", preset, "-b:v", f"{v_kbps}k",
-                 *_common_out_args(info, height),
-                 "-pass", "2", "-passlogfile", passlog]
-        if info.has_audio:
-            pass2 += ["-c:a", "aac", "-b:a", f"{a_kbps}k"]
-        pass2 += ["-y", str(out_path)]
-        _run_ffmpeg(pass2, total_us, prog_b2, should_cancel, log)
-    finally:
-        for junk in Path(out_path.parent).glob(Path(passlog).name + "*"):
-            try:
-                junk.unlink()
-            except OSError:
-                pass
+        passlog = str(out_path.with_suffix(".2pass"))
+        try:
+            pass1 = [*base_in,
+                     "-c:v", enc.name, *_preset_args(enc, preset), *enc.rate(v_kbps),
+                     "-vf", _video_filter(enc, height), "-pix_fmt", "yuv420p",
+                     "-pass", "1", "-passlogfile", passlog,
+                     "-an", "-f", "mp4", "-y", os.devnull]
+            _run_ffmpeg(pass1, total_us, prog_b1, should_cancel, log)
+
+            pass2 = [*base_in,
+                     "-c:v", enc.name, *_preset_args(enc, preset), *enc.rate(v_kbps),
+                     *_common_out_args(info, height, enc),
+                     "-pass", "2", "-passlogfile", passlog,
+                     *audio_args, "-y", str(out_path)]
+            _run_ffmpeg(pass2, total_us, prog_b2, should_cancel, log)
+        finally:
+            for junk in Path(out_path.parent).glob(Path(passlog).name + "*"):
+                try:
+                    junk.unlink()
+                except OSError:
+                    pass
 
     final = out_path.stat().st_size
     if final > limit:
@@ -337,6 +590,8 @@ def process_clip(input_path: os.PathLike | str, start: float, end: float,
                  limit: int = DISCORD_LIMIT_BYTES,
                  preset: str = DEFAULT_PRESET,
                  max_part: float = MAX_PART_SECONDS,
+                 codec: str = "h264",
+                 backend: str = "cpu",
                  progress: ProgressCB = _noop_progress,
                  log: LogCB = _noop_log,
                  should_cancel: CancelCB = _never_cancel) -> List[Path]:
@@ -344,6 +599,12 @@ def process_clip(input_path: os.PathLike | str, start: float, end: float,
     input_path = Path(input_path)
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+
+    encoder = pick_encoder(codec, backend, log)
+    log(f"Encoder: {encoder.label} ({encoder.name})")
+    if encoder.codec != "h264":
+        log("Aviso: fora do H.264 o Discord costuma anexar o arquivo em vez "
+            "de tocar direto na conversa.")
 
     info = probe(input_path)
     if end <= 0 or end > info.duration + 0.05:
@@ -363,7 +624,7 @@ def process_clip(input_path: os.PathLike | str, start: float, end: float,
             progress(overall, f"Parte {_p.index}/{_p.total} — {label}")
 
         encode_part(input_path, part, out, info, limit, preset,
-                    part_progress, should_cancel, log)
+                    part_progress, should_cancel, log, encoder=encoder)
         results.append(out)
 
     progress(1.0, "Concluído")
@@ -495,7 +756,7 @@ def download_url(url: str, out_dir: os.PathLike | str,
 # --- CLI (headless testing) --------------------------------------------------
 
 def _main(argv: Optional[List[str]] = None) -> int:
-    ap = argparse.ArgumentParser(description="Recortes — núcleo do pipeline (headless).")
+    ap = argparse.ArgumentParser(description="Klipe — núcleo do pipeline (headless).")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p = sub.add_parser("process", help="recortar/comprimir um arquivo")
@@ -506,6 +767,12 @@ def _main(argv: Optional[List[str]] = None) -> int:
     p.add_argument("--name", default=None, help="nome base (padrão: do arquivo)")
     p.add_argument("--limit-mib", type=float, default=10.0)
     p.add_argument("--max-quality", action="store_true")
+    p.add_argument("--codec", default="h264", choices=sorted(CODECS),
+                   help="padrão: h264 (o único que o Discord toca inline)")
+    p.add_argument("--backend", default="cpu", choices=sorted(BACKENDS),
+                   help="padrão: cpu; cai para a CPU se o escolhido não existir")
+
+    sub.add_parser("encoders", help="listar os encoders utilizáveis nesta máquina")
 
     d = sub.add_parser("download", help="baixar uma URL com yt-dlp")
     d.add_argument("url")
@@ -530,6 +797,22 @@ def _main(argv: Optional[List[str]] = None) -> int:
         print(json.dumps(info.__dict__, indent=2, ensure_ascii=False))
         return 0
 
+    if args.cmd == "encoders":
+        found = available_encoders()
+        usable = {e.key for e in found}
+        for codec in CODECS:
+            for backend in BACKENDS:
+                enc = next((e for e in ENCODERS
+                            if e.codec == codec and e.backend == backend), None)
+                if enc is None:
+                    continue
+                mark = "ok " if enc.key in usable else "-- "
+                print(f"[{mark}] {enc.key:12s} {enc.name}")
+        if not found:
+            print("\nNenhum encoder utilizável — o ffmpeg está instalado?")
+            return 1
+        return 0
+
     if args.cmd == "download":
         path = download_url(args.url, args.out, prog, log,
                             cookies_from_browser=args.cookies_from_browser)
@@ -543,6 +826,7 @@ def _main(argv: Optional[List[str]] = None) -> int:
             args.input, args.start, args.end, args.out, name,
             limit=int(args.limit_mib * 1024 * 1024),
             preset=QUALITY_PRESET if args.max_quality else DEFAULT_PRESET,
+            codec=args.codec, backend=args.backend,
             progress=prog, log=log,
         )
         print()

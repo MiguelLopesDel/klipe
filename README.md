@@ -67,6 +67,10 @@ python ~/.local/share/klipe/updater.py   # mostra a versão e o que há de novo
 
 Para desligar a checagem automática, exporte `KLIPE_NO_UPDATE_CHECK=1`.
 
+Checar atualização é leitura de um repositório público e **não pede credencial
+nenhuma**. Se a sua cópia foi clonada por SSH e a chave não estiver disponível,
+o Klipe refaz a consulta anonimamente por HTTPS em vez de desistir.
+
 Uma cópia com mudanças locais não salvas, ou com commits que não estão no
 servidor, nunca é atualizada automaticamente — o app avisa o motivo em vez de
 passar por cima do seu trabalho.
@@ -105,18 +109,54 @@ Para experimentar mudanças ainda não publicadas como se estivessem instaladas:
 2. Use os controles do player para navegar; clique **Marcar início** e **Marcar
    fim** nos pontos desejados (ou **Seleção inteira** para o vídeo todo).
 3. Ajuste, se quiser: **Limite (MiB)** (padrão 10 = Discord grátis), **Nome base**,
-   **Pasta de saída** (é lembrada entre sessões) e **Máxima qualidade**.
+   **Pasta de saída** (é lembrada entre sessões), **Máxima qualidade**, **Codec**
+   e **Processamento** (veja abaixo).
 4. **Processar**. Acompanhe a barra de progresso; dá para **Cancelar** a qualquer
    momento.
+
+## Codec e CPU/GPU
+
+Duas listas na tela de ajustes, ambas lembradas entre sessões.
+
+**Codec** — o padrão é **H.264**, e há um bom motivo para deixar assim: é o
+único que o Discord exibe direto na conversa. Os outros comprimem melhor (mais
+qualidade dentro dos mesmos 10 MiB), mas o Discord costuma anexar o arquivo em
+vez de tocá-lo.
+
+| codec | tamanho | Discord |
+|---|---|---|
+| **H.264** | referência | toca inline em qualquer lugar |
+| **H.265 / HEVC** | ~30% menor | costuma virar anexo |
+| **AV1** | menor ainda | preview limitado; lento na CPU |
+
+**Processamento** — **CPU** ou a GPU da máquina. O Klipe não adivinha o
+hardware: ao abrir, ele **testa** cada combinação com um encode de um segundo e
+só oferece as que realmente funcionaram. Estar compilado no ffmpeg não quer
+dizer que a GPU faz — uma placa sem motor de AV1 só reclama na hora de usar. Por
+isso a lista de Processamento muda conforme o codec escolhido.
+
+A GPU é bem mais rápida; a CPU rende um pouco mais de qualidade no mesmo
+tamanho, porque só ela faz o 2-pass de verdade (a GPU compensa com CBR limitado
+em um passe). Se a GPU falhar no meio do trabalho, o Klipe refaz a parte na CPU
+em vez de perder o serviço.
+
+Para ver o que a sua máquina suporta:
+
+```bash
+python ~/.local/share/klipe/pipeline.py encoders
+```
 
 ## O que ele faz por baixo
 
 - **Divide** a seleção em partes balanceadas de no máximo **6 min** cada.
-- Codifica cada parte em **qualidade máxima primeiro** (H.264 + AAC, yuv420p,
-  `+faststart`, MP4) — perfil que toca direto no Discord.
-- Só **recomprime** (2-pass, mirando o tamanho, baixando a resolução por uma
-  escada calibrada) as partes que passarem do limite. As que já cabem ficam na
+- Codifica cada parte em **qualidade máxima primeiro** (codec escolhido + AAC,
+  yuv420p, `+faststart`, MP4) — no padrão H.264, o perfil que toca direto no
+  Discord.
+- Só **recomprime** as partes que passarem do limite, mirando o tamanho e
+  baixando a resolução por uma escada calibrada. As que já cabem ficam na
   qualidade alta.
+- Nessa recompressão, os encoders de **CPU** fazem **2-pass** de verdade; os de
+  **GPU** não têm esse modo e usam CBR limitado em um passe.
 - **Nomeia** `nome_01.mp4`, `nome_02.mp4`, … e **nunca sobrescreve** (se já existir,
   vira `nome_01-1.mp4`).
 - **Não** envia nada para o Discord — o upload é você quem faz.
@@ -126,8 +166,11 @@ Para experimentar mudanças ainda não publicadas como se estivessem instaladas:
 O núcleo funciona por linha de comando, útil para testar/roteirizar:
 
 ```bash
+python pipeline.py encoders
 python pipeline.py probe   VIDEO.mp4
 python pipeline.py process VIDEO.mp4 --start 30 --end 480 --out ./saida --name jogo
+python pipeline.py process VIDEO.mp4 --codec hevc --backend nvenc
+python pipeline.py process VIDEO.mp4 --codec h264 --backend vaapi
 python pipeline.py download "https://youtu.be/..." --out ./baixados
 python pipeline.py download "https://youtu.be/..." --cookies-from-browser firefox
 python pipeline.py download "https://youtu.be/..." --cookies-from-browser "chrome+gnomekeyring:Default"
