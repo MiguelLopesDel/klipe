@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Klipe
+GenericName=Preparador de clipes
+Comment=Corta e comprime vídeos para enviar no Discord
+Exec=@BIN@
+Icon=io.github.miguellopesdel.Klipe
+Terminal=false
+Categories=AudioVideo;Video;AudioVideoEditing;
+Keywords=video;vídeo;clipe;clip;discord;cortar;comprimir;youtube;
+StartupNotify=true
+StartupWMClass=io.github.miguellopesdel.Klipe

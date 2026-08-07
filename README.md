@@ -8,7 +8,31 @@ longos em partes.
 Roda **direto no sistema** (sem Flatpak): usa o `ffmpeg`/`ffprobe`/`yt-dlp` da
 sua máquina.
 
+## Instalar
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/MiguelLopesDel/klipe/main/install.sh | bash
+```
+
+Não precisa de root e não mexe em nada fora da sua pasta de usuário:
+
+| onde | o que |
+|---|---|
+| `~/.local/share/klipe/` | o código, como cópia git — é o que permite a atualização automática |
+| `~/.local/bin/klipe` | o comando de terminal |
+| `~/.local/share/applications/` | o atalho no menu de aplicativos |
+| `~/.local/share/icons/` | o ícone |
+
+Depois disso é só procurar por **Klipe** no menu de aplicativos, ou rodar `klipe`
+no terminal. Rodar o instalador de novo é seguro — ele atualiza o que já existe.
+
+> Se o aviso sobre o `PATH` aparecer, o atalho no menu funciona do mesmo jeito;
+> é só o comando `klipe` no terminal que precisa de `~/.local/bin` no `PATH`.
+
 ## Instalar dependências (Arch)
+
+O instalador confere no fim o que falta, e o próprio Klipe oferece instalar
+quando você usa um recurso que depende de algo ausente. Para fazer de uma vez:
 
 ```bash
 sudo pacman -S gtk4 python-gobject \
@@ -20,9 +44,42 @@ sudo pacman -S gtk4 python-gobject \
 - O `deno` é o runtime JS que o `yt-dlp` precisa para extrair vídeos do YouTube
   hoje em dia (sem ele, o download do YouTube falha ou vem incompleto).
 
-## Rodar
+Para conferir a qualquer momento:
 
-Na raiz do repositório:
+```bash
+python deps.py
+```
+
+## Atualizar
+
+Não precisa fazer nada: ao abrir, o Klipe checa em segundo plano se tem versão
+nova e, se tiver, mostra uma faixa no topo com o botão **Atualizar**. Nada é
+baixado nem aplicado sem você clicar, e a checagem nunca atrasa a abertura do
+app.
+
+Depois de atualizar, o mesmo botão vira **Reiniciar agora**.
+
+Se preferir pela linha de comando:
+
+```bash
+python ~/.local/share/klipe/updater.py   # mostra a versão e o que há de novo
+```
+
+Para desligar a checagem automática, exporte `KLIPE_NO_UPDATE_CHECK=1`.
+
+Uma cópia com mudanças locais não salvas, ou com commits que não estão no
+servidor, nunca é atualizada automaticamente — o app avisa o motivo em vez de
+passar por cima do seu trabalho.
+
+## Desinstalar
+
+```bash
+~/.local/share/klipe/uninstall.sh
+```
+
+Suas preferências em `~/.config/klipe` continuam lá, para um reinstale futuro.
+
+## Rodar a partir do repositório (desenvolvimento)
 
 ```bash
 python main.py
@@ -30,11 +87,10 @@ python main.py
 ./run.sh
 ```
 
-Na primeira vez, se faltar alguma dependência o próprio Klipe avisa e oferece
-instalar (via `pacman`). Para conferir a qualquer momento:
+Para experimentar mudanças ainda não publicadas como se estivessem instaladas:
 
 ```bash
-python deps.py
+./install.sh --local
 ```
 
 ## Como usar

@@ -20,6 +20,7 @@ from gi.repository import Gio, GLib, Gtk  # noqa: E402
 
 import deps  # noqa: E402
 import pipeline as P  # noqa: E402
+import updater  # noqa: E402
 
 CONFIG_PATH = Path(GLib.get_user_config_dir()) / "klipe" / "config.json"
 
@@ -65,6 +66,7 @@ class Window(Gtk.ApplicationWindow):
         self.duration = 0.0
         self.cancel_event: threading.Event | None = None
         self.worker: threading.Thread | None = None
+        self.update_applied = False
         self._tmp = Path(tempfile.mkdtemp(prefix="klipe-"))
 
         root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
@@ -73,6 +75,31 @@ class Window(Gtk.ApplicationWindow):
         root.set_margin_start(12)
         root.set_margin_end(12)
         self.set_child(root)
+
+        # --- update banner: hidden until a newer version is found ----------
+        self.update_bar = Gtk.Revealer(
+            transition_type=Gtk.RevealerTransitionType.SLIDE_DOWN)
+        banner = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        for m in (banner.set_margin_top, banner.set_margin_bottom,
+                  banner.set_margin_start, banner.set_margin_end):
+            m(8)
+        self.update_lbl = Gtk.Label(xalign=0, wrap=True, hexpand=True)
+        banner.append(self.update_lbl)
+        self.update_btn = Gtk.Button(label="Atualizar")
+        self.update_btn.add_css_class("suggested-action")
+        self.update_btn.set_valign(Gtk.Align.CENTER)
+        self.update_btn.connect("clicked", self.on_update)
+        banner.append(self.update_btn)
+        later_btn = Gtk.Button(label="Depois")
+        later_btn.add_css_class("flat")
+        later_btn.set_valign(Gtk.Align.CENTER)
+        later_btn.connect("clicked",
+                          lambda *_: self.update_bar.set_reveal_child(False))
+        banner.append(later_btn)
+        banner_frame = Gtk.Frame()
+        banner_frame.set_child(banner)
+        self.update_bar.set_child(banner_frame)
+        root.append(self.update_bar)
 
         # --- source row: open file / youtube url --------------------------
         src = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
@@ -197,6 +224,71 @@ class Window(Gtk.ApplicationWindow):
 
         # Check optional runtime tools once the window is up.
         GLib.idle_add(self.check_startup_deps)
+        self.start_update_check()
+
+    # --- self-update ------------------------------------------------------
+
+    def start_update_check(self) -> None:
+        """Ask the origin repo for newer commits, off the UI thread so a slow
+        or unreachable network never delays the window."""
+        if not updater.enabled():
+            return
+        self.log(f"Klipe {updater.current_revision()}")
+
+        def worker():
+            status = updater.check()
+            GLib.idle_add(lambda: (self.show_update(status), False)[1])
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def show_update(self, status: updater.Status) -> None:
+        if status.error:
+            self.log(f"Sem checagem de atualização: {status.error}")
+            return
+        if not status.available:
+            return
+
+        newest = status.subjects[0] if status.subjects else ""
+        plural = "" if status.behind == 1 else "s"
+        text = f"Nova versão do Klipe disponível ({status.behind} mudança{plural})."
+        if newest:
+            text += f" Última: {newest}"
+        if status.blocked:
+            text += f"\nNão dá para atualizar automaticamente: {status.blocked}."
+            self.update_btn.set_visible(False)
+        self.update_lbl.set_text(text)
+        self.update_bar.set_reveal_child(True)
+
+    def on_update(self, btn: Gtk.Button) -> None:
+        # Same button, two jobs: it becomes "Reiniciar agora" once applied.
+        if self.update_applied:
+            self.restart_app()
+            return
+        btn.set_sensitive(False)
+        self.update_lbl.set_text("Atualizando…")
+
+        def worker():
+            ok, detail = updater.apply()
+            GLib.idle_add(lambda: (self.update_finished(ok, detail), False)[1])
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def update_finished(self, ok: bool, detail: str) -> None:
+        self.update_btn.set_sensitive(True)
+        if not ok:
+            self.update_lbl.set_text(f"Falha ao atualizar: {detail}")
+            self.update_btn.set_label("Tentar de novo")
+            return
+        self.update_applied = True
+        self.update_lbl.set_text(
+            f"Atualizado para {detail}. Reinicie para usar a nova versão.")
+        self.update_btn.set_label("Reiniciar agora")
+
+    def restart_app(self) -> None:
+        if self.worker is not None and self.worker.is_alive():
+            self.log("Há um trabalho em andamento — cancele antes de reiniciar.")
+            return
+        updater.restart()
 
     # --- dependency checking ---------------------------------------------
 
