@@ -152,7 +152,7 @@ def install(deps: List[Dep],
 # --- terminal preflight (used when GTK itself is missing) --------------------
 
 def print_terminal_instructions(deps: List[Dep], file=sys.stderr) -> None:
-    print("Recortes: faltam dependências para abrir a interface:\n", file=file)
+    print("Klipe: faltam dependências para abrir a interface:\n", file=file)
     for d in deps:
         line = f"  • {d.label} — {d.purpose}"
         if d.note:
